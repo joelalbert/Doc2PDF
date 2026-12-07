@@ -1,4 +1,4 @@
-name: Build Windows EXE (lite)
+name: Build Windows EXE
 
 on:
   push:
