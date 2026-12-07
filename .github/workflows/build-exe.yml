@@ -19,7 +19,8 @@ permissions:
   contents: write           # needed to attach the exes to a GitHub Release
 
 env:
-  ICON_FILE: doctopdf.ico
+  SCRIPT_FILE: doc_pdf_converter_lite.py   # must match the script's name in your repo root
+  ICON_FILE: doctopdf.ico                  # must exist in your repo root
   # Latest UB-Mannheim Windows installer, as listed on https://github.com/UB-Mannheim/tesseract/wiki
   # When a new version appears on that page, update this URL.
   TESSERACT_INSTALLER_URL: https://github.com/tesseract-ocr/tesseract/releases/download/5.5.3/tesseract-ocr-w64-setup-5.5.3.20260724.exe
@@ -45,6 +46,16 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Verify required files are in the repository
+        run: |
+          foreach ($f in $env:SCRIPT_FILE, $env:ICON_FILE) {
+            if (-not (Test-Path $f)) {
+              Write-Host "Files in the repository root:"
+              Get-ChildItem -Name
+              throw "Missing '$f' in the repository root (case-sensitive name; make sure it is committed and pushed)."
+            }
+          }
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -125,7 +136,8 @@ jobs:
           )
           if ("${{ matrix.variant }}" -eq "full") { $pyArgs += @("--collect-all", "pdf2docx") }
 
-          pyinstaller @pyArgs doc_pdf_converter_lite.py
+          pyinstaller @pyArgs $env:SCRIPT_FILE
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed (exit code $LASTEXITCODE). The error is in the log lines above." }
 
           Get-ChildItem dist | Select-Object Name, @{n="MB"; e={[math]::Round($_.Length / 1MB, 1)}}
 
