@@ -19,7 +19,7 @@ permissions:
   contents: write           # needed to attach the exes to a GitHub Release
 
 env:
-  SCRIPT_FILE: doc_pdf_converter_lite.py   # must match the script's name in your repo root
+  SCRIPT_FILE: doc_pdf_converter.py   # must match the script's name in your repo root
   ICON_FILE: doctopdf.ico                  # must exist in your repo root
   # Latest UB-Mannheim Windows installer, as listed on https://github.com/UB-Mannheim/tesseract/wiki
   # When a new version appears on that page, update this URL.
