@@ -13,13 +13,15 @@ and a saveable log.
 
 Python packages:
     pip install customtkinter pymupdf python-docx pytesseract pillow pywin32 tkinterdnd2
-    pip install pdf2docx      # OPTIONAL: "full" build. Leave it out for the small "lite" build.
+    pip install pdf2docx      # keeps tables/columns when converting digital PDFs to Word
     (tkinterdnd2 is optional: without it the app works, just without drag and drop)
     (pdf2docx is optional: without it, digital PDFs are converted with a simpler built-in
      converter that keeps text, bold/italic and images but not tables or column layout)
 
 External programs:
-    * Tesseract OCR   (needed for OCR; install extra language packs for Hindi/Malayalam etc.)
+    * Tesseract OCR   (needed for OCR; NOT bundled with the app. The app looks for it on the
+                       PATH first, then in the default install folders, and shows a warning
+                       if it is missing. Install extra language packs for Hindi/Malayalam etc.)
         Windows: https://github.com/UB-Mannheim/tesseract/wiki
         macOS:   brew install tesseract tesseract-lang
         Linux:   sudo apt install tesseract-ocr tesseract-ocr-hin tesseract-ocr-mal
@@ -38,6 +40,7 @@ import tempfile
 import threading
 import time
 import traceback
+import webbrowser
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
@@ -246,28 +249,37 @@ def parse_pages(spec: str, n: int, ordered: bool = False) -> list[int]:
     return flat if ordered else sorted(set(flat))
 
 
+TESSERACT_DOWNLOAD_URL = "https://github.com/UB-Mannheim/tesseract/wiki"
+TESSERACT_MISSING_MSG = (
+    "Tesseract OCR was not found on this computer (checked the PATH and the default install folders).\n\n"
+    "OCR features (scanned PDFs, images, Force OCR) need it. Download and install Tesseract, "
+    "and tick the language packs you need (e.g. Hindi, Malayalam) during setup, then restart this app.\n\n"
+    f"Download: {TESSERACT_DOWNLOAD_URL}"
+)
+
+
 def configure_tesseract() -> bool:
-    """Point pytesseract at the Tesseract binary (bundled copy first, then system install)."""
+    """Point pytesseract at an installed Tesseract: the PATH first, then the default install folders."""
     import pytesseract
 
-    # 1) Tesseract bundled inside a PyInstaller build (folder "tesseract" next to the app data)
-    base = getattr(sys, "_MEIPASS", None)
-    if base:
-        exe = Path(base, "tesseract", "tesseract.exe")
-        if exe.exists():
-            os.environ["TESSDATA_PREFIX"] = str(Path(base, "tesseract", "tessdata"))
-            pytesseract.pytesseract.tesseract_cmd = str(exe)
-            return True
-
-    # 2) Installed system-wide
-    if shutil.which("tesseract"):
+    # 1) On the PATH (environment)
+    found = shutil.which("tesseract")
+    if found:
+        pytesseract.pytesseract.tesseract_cmd = found
         return True
-    for p in (
+
+    # 2) Default install locations
+    candidates = [
         r"C:\Program Files\Tesseract-OCR\tesseract.exe",
         r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
         "/opt/homebrew/bin/tesseract",
         "/usr/local/bin/tesseract",
-    ):
+        "/usr/bin/tesseract",
+    ]
+    local = os.environ.get("LOCALAPPDATA")  # per-user installs
+    if local:
+        candidates.insert(2, os.path.join(local, "Programs", "Tesseract-OCR", "tesseract.exe"))
+    for p in candidates:
         if os.path.exists(p):
             pytesseract.pytesseract.tesseract_cmd = p
             return True
@@ -336,7 +348,7 @@ class Ctx:
     def need_tesseract(self):
         if not self._tess_ok:
             if not configure_tesseract():
-                raise RuntimeError("Tesseract OCR not found. Install it (see the top of this file).")
+                raise RuntimeError(TESSERACT_MISSING_MSG)
             self._tess_ok = True
 
     def close(self):
@@ -655,7 +667,7 @@ def pdf_to_word(ctx: Ctx, src: Path):
                         cv.close()
             return [final]
 
-        # Page-by-page path (scanned or mixed PDFs, or the lite build)
+        # Page-by-page path (scanned or mixed PDFs, or pdf2docx not installed)
         use_ocr = ocr_mode in ("Auto", "Force OCR")
         need = [i for i in range(n) if ocr_mode == "Force OCR" or not has_text[i]]
         texts = {}
@@ -666,7 +678,7 @@ def pdf_to_word(ctx: Ctx, src: Path):
         elif need and not any(has_text):
             ctx.log("  no text layer and OCR is off: output will be empty")
         if not HAS_PDF2DOCX and any(has_text) and ocr_mode != "Force OCR":
-            ctx.log("  lite converter: text, bold/italic and images kept; tables and columns simplified")
+            ctx.log("  pdf2docx not installed: text, bold/italic and images kept; tables and columns simplified")
 
         from docx import Document
         from docx.shared import Pt
@@ -1156,7 +1168,7 @@ class App(*_APP_BASES):
         super().__init__()
         if HAS_DND:
             self.TkdndVersion = TkinterDnD._require(self)
-        self.title("Doc ⇄ PDF Converter (OCR)" + ("" if HAS_PDF2DOCX else " – Lite"))
+        self.title("Doc ⇄ PDF Converter (OCR)")
         w, h = 860, 720  # opening size
         x = (self.winfo_screenwidth() - w) // 2
         y = max((self.winfo_screenheight() - h) // 2 - 20, 0)
@@ -1178,6 +1190,7 @@ class App(*_APP_BASES):
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
+        self.after(700, self._check_tesseract)
 
     # ---- helpers ----------------------------------------------------------------
     def _cfg(self, key, default):
@@ -1585,6 +1598,22 @@ class App(*_APP_BASES):
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
+
+    def _check_tesseract(self):
+        """Warn once at startup if Tesseract isn't installed, and offer to open the download page."""
+        try:
+            ok = configure_tesseract()
+        except Exception:
+            ok = False
+        if ok:
+            return
+        self.log("Tesseract OCR not found: OCR features are unavailable until it is installed.")
+        if messagebox.askyesno(
+            "Tesseract OCR not found",
+            TESSERACT_MISSING_MSG + "\n\nOpen the download page now?",
+            icon="warning",
+        ):
+            webbrowser.open(TESSERACT_DOWNLOAD_URL)
 
     def _show_password_dialog(self, name, attempt):
         dlg = PasswordDialog(self, name, attempt)
