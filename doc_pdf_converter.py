@@ -1,6 +1,6 @@
 """
-Doc <-> PDF Converter (with OCR)
---------------------------------
+PageMorph - documents, scans and PDFs, converted and reshaped (with OCR)
+------------------------------------------------------------------------
 One window, many tasks (drag and drop files or folders onto it):
 
   Convert   Auto (mixed files) | Office -> PDF (Word, Excel, PowerPoint, RTF) | PDF -> Word |
@@ -12,7 +12,7 @@ settings, retry of failed files, overwrite or auto-rename, open the output folde
 and a saveable log.
 
 Python packages:
-    pip install customtkinter pymupdf python-docx pytesseract pillow pywin32 tkinterdnd2
+    pip install customtkinter pymupdf python-docx pillow pywin32 tkinterdnd2
     pip install pdf2docx      # keeps tables/columns when converting digital PDFs to Word
     (tkinterdnd2 is optional: without it the app works, just without drag and drop)
     (pdf2docx is optional: without it, digital PDFs are converted with a simpler built-in
@@ -29,6 +29,7 @@ External programs:
 """
 
 import io
+import logging
 import json
 import os
 import queue
@@ -44,7 +45,7 @@ import webbrowser
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
@@ -86,6 +87,11 @@ ALL_EXT = OFFICE_EXT + PDF_EXT + IMAGE_EXT
 
 OCR_DPI = 300
 OCR_TIMEOUT = 300  # seconds per page
+SCAN_TEXT_MAX = 150  # a page with less text than this plus a big picture counts as a scan
+OFFICE_TIMEOUT = 600  # seconds before a hung Word/Excel/PowerPoint is stopped
+
+APP_TITLE = "PageMorph"  # window title: change this to rename the app
+APP_ID = "DocPDFConverter"  # settings folder name (keep it so saved settings survive a rename)
 
 # (label shown in the Task menu, internal key, accepted file types, file-dialog label)
 TASKS = [
@@ -110,8 +116,8 @@ TASK_BY_KEY = {t[1]: t for t in TASKS}
 OCR_TASKS = {"auto", "pdf2word", "searchable", "img2pdf"}
 
 
-class Cancelled(Exception):
-    pass
+class Cancelled(BaseException):
+    """Raised to stop a batch. A BaseException so library code can't swallow it."""
 
 
 class PasswordSkipped(Exception):
@@ -123,7 +129,7 @@ class PasswordSkipped(Exception):
 # ----------------------------------------------------------------------------
 def settings_path() -> Path:
     base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
-    return Path(base) / "DocPDFConverter" / "settings.json"
+    return Path(base) / APP_ID / "settings.json"
 
 
 def load_settings() -> dict:
@@ -146,27 +152,9 @@ def save_settings(data: dict):
 # ----------------------------------------------------------------------------
 # Helpers
 # ----------------------------------------------------------------------------
-def unique_path(path: Path) -> Path:
-    """Return a path that doesn't overwrite an existing file."""
-    if not path.exists():
-        return path
-    i = 1
-    while True:
-        candidate = path.with_name(f"{path.stem} ({i}){path.suffix}")
-        if not candidate.exists():
-            return candidate
-        i += 1
-
-
-def unique_dir(path: Path) -> Path:
-    if not path.exists():
-        return path
-    i = 1
-    while True:
-        candidate = path.with_name(f"{path.name} ({i})")
-        if not candidate.exists():
-            return candidate
-        i += 1
+def path_key(p) -> str:
+    """Normalised form of a path, for comparing names on a case-insensitive file system."""
+    return os.path.normcase(os.path.abspath(str(p)))
 
 
 @contextmanager
@@ -185,6 +173,35 @@ def staged(final: Path):
             if final.exists():
                 final.unlink()
             shutil.move(str(tmp), str(final))
+
+
+def natural_key(p: Path):
+    """Sort key: folder, then name with numbers compared as numbers (page2 before page10)."""
+    parts = re.split(r"(\d+)", p.name.lower())
+    return p.parent.as_posix().lower(), [int(t) if i % 2 else t for i, t in enumerate(parts)]
+
+
+def scan_folder(folder: Path, ext, recursive: bool):
+    """Return (files with a wanted extension in natural order, number of unreadable folders)."""
+    found, errors = [], 0
+
+    def wanted(name):
+        return name.lower().endswith(tuple(ext)) and not name.startswith("~$")
+
+    if recursive:
+        def onerr(_e):
+            nonlocal errors
+            errors += 1
+
+        for root, _dirs, names in os.walk(folder, onerror=onerr):
+            found += [Path(root) / n for n in names if wanted(n)]
+    else:
+        try:
+            found = [p for p in folder.iterdir() if wanted(p.name) and p.is_file()]
+        except OSError:
+            errors += 1
+    found.sort(key=natural_key)
+    return found, errors
 
 
 def human_size(n: int) -> str:
@@ -228,18 +245,29 @@ def check_spec_syntax(spec: str):
 
 
 def parse_groups(spec: str, n: int) -> list[list[int]]:
-    """'1-3, 7, 9-5' -> [[0,1,2],[6],[8,7,6,5,4]] (zero-based, one list per token)."""
+    """
+    '1-3, 7, 9-5, last-1' -> [[0,1,2],[6],[8,7,6,5,4],[n-2]] (zero-based, one list per token).
+    'a-b' is a range (counting down if a > b); 'last-N' / 'end-N' means N pages before the last page.
+    """
 
-    def val(x):
-        v = n if x in ("last", "end") else int(x)
+    def val(v):
         if not 1 <= v <= n:
             raise ValueError(f"page {v} is out of range (this PDF has {n} pages)")
         return v
 
+    def num(x):
+        return n if x in ("last", "end") else int(x)
+
     groups = []
     for m in _tokens(spec):
-        a = val(m.group(1))
-        b = val(m.group(2)) if m.group(2) else a
+        first, second = m.group(1), m.group(2)
+        if first in ("last", "end") and second and second.isdigit():
+            if n - int(second) < 1:
+                raise ValueError(f"'{first}-{second}' goes past the first page (this PDF has {n} pages)")
+            groups.append([n - int(second) - 1])
+            continue
+        a = val(num(first))
+        b = val(num(second)) if second else a
         groups.append(list(range(a - 1, b)) if a <= b else list(range(a - 1, b - 2, -1)))
     return groups
 
@@ -250,40 +278,112 @@ def parse_pages(spec: str, n: int, ordered: bool = False) -> list[int]:
 
 
 TESSERACT_DOWNLOAD_URL = "https://github.com/UB-Mannheim/tesseract/wiki"
+LANG_PACKS_URL = "https://github.com/tesseract-ocr/tessdata_fast"
 TESSERACT_MISSING_MSG = (
     "Tesseract OCR was not found on this computer (checked the PATH and the default install folders).\n\n"
-    "OCR features (scanned PDFs, images, Force OCR) need it. Download and install Tesseract, "
-    "and tick the language packs you need (e.g. Hindi, Malayalam) during setup, then restart this app.\n\n"
+    "OCR features (scanned PDFs, images, Force OCR) need it. Download and install Tesseract and tick the "
+    "language packs you need (e.g. Hindi, Malayalam) during setup. Afterwards just run your conversion "
+    "again (restart this app if it still isn't detected).\n\n"
     f"Download: {TESSERACT_DOWNLOAD_URL}"
 )
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console flash on Windows
+_tess_cmd: str | None = None
+_tess_version: tuple | None = None
+_lang_cache: list | None = None
+
+
+def _nowin() -> dict:
+    return {"creationflags": _NO_WINDOW} if _NO_WINDOW else {}
+
 
 def configure_tesseract() -> bool:
-    """Point pytesseract at an installed Tesseract: the PATH first, then the default install folders."""
-    import pytesseract
-
-    # 1) On the PATH (environment)
+    """Locate Tesseract: the PATH first, then the default install folders."""
+    global _tess_cmd, _tess_version, _lang_cache
     found = shutil.which("tesseract")
-    if found:
-        pytesseract.pytesseract.tesseract_cmd = found
-        return True
+    if not found:
+        candidates = [
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+            "/opt/homebrew/bin/tesseract",
+            "/usr/local/bin/tesseract",
+            "/usr/bin/tesseract",
+        ]
+        local = os.environ.get("LOCALAPPDATA")  # per-user installs
+        if local:
+            candidates.insert(2, os.path.join(local, "Programs", "Tesseract-OCR", "tesseract.exe"))
+        found = next((p for p in candidates if os.path.exists(p)), None)
+    if not found:
+        return False
+    if found != _tess_cmd:
+        _tess_cmd, _tess_version, _lang_cache = found, None, None
+    return True
 
-    # 2) Default install locations
-    candidates = [
-        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-        "/opt/homebrew/bin/tesseract",
-        "/usr/local/bin/tesseract",
-        "/usr/bin/tesseract",
-    ]
-    local = os.environ.get("LOCALAPPDATA")  # per-user installs
-    if local:
-        candidates.insert(2, os.path.join(local, "Programs", "Tesseract-OCR", "tesseract.exe"))
-    for p in candidates:
-        if os.path.exists(p):
-            pytesseract.pytesseract.tesseract_cmd = p
-            return True
-    return False
+
+def get_installed_languages() -> list[str]:
+    """Language packs Tesseract can use (without 'osd')."""
+    global _lang_cache
+    if _lang_cache is None:
+        try:
+            r = subprocess.run([_tess_cmd, "--list-langs"], capture_output=True, text=True, timeout=30,
+                               encoding="utf-8", errors="replace", **_nowin())
+            lines = (r.stdout + "\n" + r.stderr).splitlines()
+            _lang_cache = sorted({l.strip() for l in lines
+                                  if re.fullmatch(r"[A-Za-z0-9_]+", l.strip()) and l.strip() != "osd"})
+        except Exception:
+            _lang_cache = []
+    return _lang_cache
+
+
+def missing_languages(lang: str) -> list[str]:
+    """Parts of a 'eng+hin' style value that Tesseract doesn't have (empty if the list is unknown)."""
+    installed = set(get_installed_languages())
+    if not installed:
+        return []
+    return [p for p in (x.strip() for x in lang.split("+")) if p and p not in installed]
+
+
+def tesseract_supports_textonly() -> bool:
+    """Tesseract 4.1+ can write a text-only PDF layer, so the original page image can stay untouched."""
+    global _tess_version
+    if _tess_version is None:
+        try:
+            r = subprocess.run([_tess_cmd, "--version"], capture_output=True, text=True, timeout=20, **_nowin())
+            m = re.search(r"tesseract\s+v?(\d+)\.(\d+)", (r.stdout + r.stderr).lower())
+            _tess_version = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        except Exception:
+            _tess_version = (0, 0)
+    return _tess_version >= (4, 1)
+
+
+def run_tesseract(args, should_stop, timeout: float, single_thread: bool):
+    """
+    Run one Tesseract process. Polls `should_stop()` so Cancel kills it at once, and enforces a timeout.
+    Returns its stdout bytes.
+    """
+    env = os.environ.copy()
+    if single_thread:
+        env["OMP_THREAD_LIMIT"] = "1"  # when several run in parallel, don't let each one multi-thread
+    proc = subprocess.Popen([_tess_cmd, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, **_nowin())
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if should_stop():
+                proc.kill()
+                proc.communicate()
+                raise Cancelled()
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.communicate()
+                raise RuntimeError(f"OCR took longer than {int(timeout)} seconds on one page")
+    if proc.returncode != 0:
+        msg = err.decode("utf-8", "replace").strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"Tesseract failed: {msg}")
+    return out
 
 
 def add_text(docx_doc, text: str, keep_breaks: bool):
@@ -326,6 +426,8 @@ class Ctx:
         self.base = 0
         self.total = 1
         self._tess_ok = False
+        self._claimed: set[str] = set()  # outputs created in this batch
+        self._inputs = {path_key(f) for f in settings.get("files", [])}  # never overwrite a source file
 
     def check_cancel(self):
         if self.cancel.is_set():
@@ -335,21 +437,46 @@ class Ctx:
         """frac = progress (0..1) within the item currently being processed."""
         self._progress((self.base + max(0.0, min(1.0, frac))) / self.total)
 
+    def claim(self, p: Path, is_dir: bool = False) -> Path:
+        """
+        Reserve an output name. In auto-rename mode an existing name gets ' (1)', ' (2)'...; in overwrite
+        mode an existing file is replaced, except that two outputs of one batch (a.docx and a.xlsx both
+        becoming a.pdf) or a source file are never overwritten.
+        """
+
+        def busy(q: Path) -> bool:
+            k = path_key(q)
+            return k in self._claimed or k in self._inputs or (not self.overwrite and q.exists())
+
+        q, i = p, 1
+        while busy(q):
+            q = p.with_name(f"{p.name} ({i})") if is_dir else p.with_name(f"{p.stem} ({i}){p.suffix}")
+            i += 1
+        self._claimed.add(path_key(q))
+        return q
+
     def out_file(self, src: Path, suffix: str, ext: str) -> Path:
-        d = self.out_dir or src.parent
-        p = d / f"{src.stem}{suffix}{ext}"
-        return p if self.overwrite else unique_path(p)
+        return self.claim((self.out_dir or src.parent) / f"{src.stem}{suffix}{ext}")
 
     def out_folder(self, src: Path, suffix: str) -> Path:
-        d = self.out_dir or src.parent
-        p = d / f"{src.stem}{suffix}"
-        return p if self.overwrite else unique_dir(p)
+        return self.claim((self.out_dir or src.parent) / f"{src.stem}{suffix}", is_dir=True)
 
-    def need_tesseract(self):
+    def need_tesseract(self, lang: str):
+        """Make sure Tesseract and the requested language packs are there; raise a clear error if not."""
+        global _lang_cache
         if not self._tess_ok:
             if not configure_tesseract():
                 raise RuntimeError(TESSERACT_MISSING_MSG)
+            _lang_cache = None  # re-read the installed languages (a pack may have been added)
             self._tess_ok = True
+        missing = missing_languages(lang)
+        if missing:
+            tessdata = Path(_tess_cmd).parent / "tessdata"
+            raise RuntimeError(
+                f"Tesseract has no language pack for: {', '.join(missing)}.\n"
+                f"Installed: {', '.join(get_installed_languages()) or 'none'}.\n"
+                f"Re-run the Tesseract installer and tick the extra languages, or download the "
+                f".traineddata file(s) from {LANG_PACKS_URL} into {tessdata}")
 
     def close(self):
         self.office.close()
@@ -363,12 +490,22 @@ def resolve_workers(choice) -> int:
 
 def open_pdf(ctx: Ctx, path: Path):
     """Open a PDF; if it needs a password, try known ones, then ask the user (3 tries)."""
-    doc = fitz.open(str(path))
-    if not doc.needs_pass:
+    try:
+        doc = fitz.open(str(path))
+    except Exception as e:
+        raise RuntimeError(f"could not open {path.name} (damaged or not a PDF?): {e}") from e
+
+    def nonempty():
+        if len(doc) == 0:
+            doc.close()
+            raise RuntimeError(f"{path.name} has no pages (the file may be damaged)")
         return doc
+
+    if not doc.needs_pass:
+        return nonempty()
     for pw in ctx.pw.known:
         if doc.authenticate(pw):
-            return doc
+            return nonempty()
     for attempt in range(3):
         pw = ctx.pw.ask(path.name, attempt)
         if pw is None:
@@ -377,7 +514,7 @@ def open_pdf(ctx: Ctx, path: Path):
         if doc.authenticate(pw):
             if pw not in ctx.pw.known:
                 ctx.pw.known.append(pw)
-            return doc
+            return nonempty()
     doc.close()
     raise RuntimeError("wrong password (3 attempts)")
 
@@ -397,14 +534,61 @@ def note_protected(ctx: Ctx, doc):
         ctx.log("  note: the source is protected (password or restrictions); the result is not")
 
 
+def _office_pid(app):
+    """Process id of a started Office application (None if it can't be found)."""
+    try:
+        import win32process
+
+        for attr in ("Hwnd", "HWND"):
+            try:
+                hwnd = getattr(app, attr)
+            except Exception:
+                continue
+            if hwnd:
+                return win32process.GetWindowThreadProcessId(hwnd)[1]
+    except Exception:
+        pass
+    return None
+
+
+class _Watchdog:
+    """Stops a hung Office process when the user cancels or the conversion takes too long."""
+
+    def __init__(self, pid, cancel, timeout):
+        self.pid, self.cancel, self.timeout = pid, cancel, timeout
+        self.fired = False
+        self._done = threading.Event()
+        if pid:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        deadline = time.monotonic() + self.timeout
+        while not self._done.wait(0.5):
+            if (self.cancel is not None and self.cancel.is_set()) or time.monotonic() > deadline:
+                self.fired = True
+                try:
+                    subprocess.run(["taskkill", "/F", "/PID", str(self.pid)], capture_output=True,
+                                   timeout=15, **_nowin())
+                except Exception:
+                    pass
+                return
+
+    def stop(self):
+        self._done.set()
+
+
 class OfficeApps:
     """
     Drives Microsoft Word, Excel and PowerPoint through COM (Windows only). Each program is
-    started once, on first use, and reused for the whole batch.
+    started once, on first use, and reused for the whole batch. A program that crashed or had to be
+    stopped is dropped, so the next file starts a fresh one.
     """
+
+    _NO_PASSWORD = "no-password-supplied"  # given to Open() so a protected file errors out instead of prompting
 
     def __init__(self):
         self.apps = {}
+        self.pids = {}
         self._com = False
 
     def _init_com(self):
@@ -438,20 +622,28 @@ class OfficeApps:
         except Exception:
             pass
         self.apps[kind] = app
+        self.pids[kind] = _office_pid(app)
         return app
 
-    def convert(self, kind: str, src: Path, dst: Path):
-        app = self._app(kind)
+    @staticmethod
+    def _alive(app) -> bool:
+        try:
+            app.Name
+            return True
+        except Exception:
+            return False
+
+    def _do_convert(self, app, kind: str, src: Path, dst: Path):
         path, out = str(src.resolve()), str(dst.resolve())
         if kind == "word":
-            doc = app.Documents.Open(path, ConfirmConversions=False, ReadOnly=True,
-                                     AddToRecentFiles=False, NoEncodingDialog=True)
+            doc = app.Documents.Open(path, ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False,
+                                     PasswordDocument=self._NO_PASSWORD, NoEncodingDialog=True)
             try:
                 doc.ExportAsFixedFormat(OutputFileName=out, ExportFormat=17)  # 17 = PDF
             finally:
                 doc.Close(False)
         elif kind == "excel":
-            wb = app.Workbooks.Open(path, UpdateLinks=0, ReadOnly=True)
+            wb = app.Workbooks.Open(path, UpdateLinks=0, ReadOnly=True, Password=self._NO_PASSWORD)
             try:
                 wb.ExportAsFixedFormat(0, out)  # 0 = PDF
             finally:
@@ -463,6 +655,27 @@ class OfficeApps:
             finally:
                 pres.Close()
 
+    def convert(self, kind: str, src: Path, dst: Path, cancel=None):
+        app = self._app(kind)
+        dog = _Watchdog(self.pids.get(kind), cancel, OFFICE_TIMEOUT)
+        try:
+            self._do_convert(app, kind, src, dst)
+        except Exception as e:
+            if dog.fired or not self._alive(app):  # it crashed or was stopped: start a new one next time
+                self.apps.pop(kind, None)
+                self.pids.pop(kind, None)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled() from e
+            if dog.fired:
+                raise RuntimeError(f"Microsoft {kind.title()} did not finish within "
+                                   f"{OFFICE_TIMEOUT // 60} minutes and was stopped") from e
+            if "password" in str(e).lower():
+                raise RuntimeError("this Office file is password-protected; remove the password in "
+                                   "Word/Excel/PowerPoint first") from e
+            raise
+        finally:
+            dog.stop()
+
     def close(self):
         for kind, app in self.apps.items():
             try:
@@ -470,6 +683,7 @@ class OfficeApps:
             except Exception:
                 pass
         self.apps.clear()
+        self.pids.clear()
         if self._com:
             import pythoncom
 
@@ -480,74 +694,176 @@ class OfficeApps:
 # ----------------------------------------------------------------------------
 # OCR (parallel)
 # ----------------------------------------------------------------------------
-def ocr_pages(ctx: Ctx, doc, indices, lang: str, as_pdf: bool, tmp_dir=None, on_done=None) -> dict:
+_META_KEYS = ("title", "author", "subject", "keywords", "creator", "producer", "creationDate", "modDate")
+
+
+def copy_doc_info(src, dst):
+    """Carry the bookmarks (table of contents) and document properties over to a rebuilt PDF."""
+    try:
+        md = {k: v for k, v in (src.metadata or {}).items() if k in _META_KEYS and v}
+        if md:
+            dst.set_metadata(md)
+    except Exception:
+        pass
+    try:
+        toc = src.get_toc()
+        if toc:
+            dst.set_toc(toc)
+    except Exception:
+        pass
+
+
+def classify_pages(doc) -> list[str]:
     """
-    OCR the given pages in parallel. Pages are rendered one at a time (MuPDF isn't thread-safe)
-    and handed to a pool of Tesseract processes. Returns {page_index: text | single-page-PDF bytes}.
+    Label every page: "text" (has a text layer), "scan" (a picture that needs OCR) or "blank".
+    A page with a big picture and only a little text (a stamp, a header) still counts as a scan, and a
+    nearly empty page without pictures is blank, so it never forces OCR or the simple converter.
     """
-    import pytesseract
-    from PIL import Image
-
-    ctx.need_tesseract()
-    workers = ctx.workers
-    if workers > 1:
-        os.environ["OMP_THREAD_LIMIT"] = "1"  # avoid every Tesseract also multi-threading itself
-
-    def job(i, img):
-        if as_pdf:
-            jpg = os.path.join(tmp_dir, f"p{i}.jpg")
-            img.save(jpg, "JPEG", quality=85, dpi=(OCR_DPI, OCR_DPI))
-            return pytesseract.image_to_pdf_or_hocr(jpg, extension="pdf", lang=lang, timeout=OCR_TIMEOUT)
-        return pytesseract.image_to_string(img, lang=lang, timeout=OCR_TIMEOUT)
-
-    results, pending, finished = {}, {}, 0
-    total = len(indices)
-
-    def drain(limit):
-        nonlocal finished
-        while len(pending) > limit:
-            done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
-            for fut in done:
-                results[pending.pop(fut)] = fut.result()  # re-raises a worker's error
-                finished += 1
-                if on_done:
-                    on_done(finished, total)
-
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    kinds = []
+    for page in doc:
+        t = len(page.get_text().strip())
+        if t >= SCAN_TEXT_MAX:
+            kinds.append("text")
+            continue
+        area = max(page.rect.width * page.rect.height, 1.0)
+        cover = 0.0  # share of the page covered by the biggest picture
         try:
-            for i in indices:
-                ctx.check_cancel()
-                drain(workers * 2 - 1)  # keep at most 2x workers pages in memory
-                pix = doc[i].get_pixmap(dpi=OCR_DPI, alpha=False)
-                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                pending[ex.submit(job, i, img)] = i
-            drain(0)
-        except BaseException:
-            for fut in pending:
-                fut.cancel()
-            raise
-    return results
-
-
-def searchable_doc(ctx: Ctx, doc, force: bool, lang: str, tmp_dir, on_done=None):
-    """Return (new_doc, pages_ocrd): a copy of `doc` where scanned pages gain an invisible text layer."""
-    n = len(doc)
-    has_text = [len(p.get_text().strip()) > 20 for p in doc]
-    need = [i for i in range(n) if force or not has_text[i]]
-    results = ocr_pages(ctx, doc, need, lang, True, tmp_dir, on_done) if need else {}
-    out = fitz.open()
-    for i in range(n):
-        if i in results:
-            new = out.new_page(width=doc[i].rect.width, height=doc[i].rect.height)
-            ocr_doc = fitz.open("pdf", results[i])
-            new.show_pdf_page(new.rect, ocr_doc, 0)  # scale to the original page size
-            ocr_doc.close()
+            for info in page.get_image_info():
+                r = fitz.Rect(info["bbox"]) & page.rect
+                if not r.is_empty:
+                    cover = max(cover, r.width * r.height / area)
+        except Exception:
+            pass
+        if t > 20:
+            kinds.append("scan" if cover >= 0.8 else "text")
+        elif cover >= 0.25:
+            kinds.append("scan")
+        elif t == 0 and not page.get_drawings():
+            kinds.append("blank")
         else:
-            out.insert_pdf(doc, from_page=i, to_page=i)  # already searchable
-    return out, len(need)
+            kinds.append("text")
+    return kinds
 
 
 # ----------------------------------------------------------------------------
+# OCR (parallel)
+# ----------------------------------------------------------------------------
+def ocr_pages(ctx: Ctx, doc, jobs, lang: str, on_result, on_done=None):
+    """
+    OCR pages in parallel. `jobs` is [(page_index, kind)] where kind is
+      "text"      -> on_result(i, "text", str)
+      "textonly"  -> on_result(i, "textonly", pdf_bytes): an invisible text layer to lay over the original page
+      "full"      -> on_result(i, "full", pdf_bytes): the page picture plus the text layer
+    Pages are rendered one at a time (MuPDF isn't thread-safe) and handed to a pool of Tesseract
+    processes. Each result is passed to `on_result` (on the calling thread) as soon as it is ready,
+    so nothing piles up in memory. Cancel kills the running Tesseract processes at once.
+    """
+    from PIL import Image
+
+    ctx.need_tesseract(lang)
+    workers = ctx.workers
+    abort = threading.Event()
+
+    def stop():
+        return abort.is_set() or ctx.cancel.is_set()
+
+    with tempfile.TemporaryDirectory() as td:
+
+        def job(i, kind, size, samples):
+            if kind == "full":
+                path = os.path.join(td, f"p{i}.jpg")
+                Image.frombytes("RGB", size, samples).save(path, "JPEG", quality=85, dpi=(OCR_DPI, OCR_DPI))
+            else:
+                path = os.path.join(td, f"p{i}.png")
+                Image.frombytes("L", size, samples).save(path, dpi=(OCR_DPI, OCR_DPI))
+            try:
+                if kind == "text":
+                    out = run_tesseract([path, "stdout", "-l", lang], stop, OCR_TIMEOUT, workers > 1)
+                    return i, kind, out.decode("utf-8", "replace")
+                base = os.path.join(td, f"o{i}")
+                args = [path, base, "-l", lang]
+                if kind == "textonly":
+                    args += ["-c", "textonly_pdf=1"]
+                run_tesseract(args + ["pdf"], stop, OCR_TIMEOUT, workers > 1)
+                with open(base + ".pdf", "rb") as fh:
+                    return i, kind, fh.read()
+            finally:
+                for f in (path, os.path.join(td, f"o{i}.pdf")):
+                    try:
+                        os.remove(f)
+                    except OSError:
+                        pass
+
+        pending, finished, total = {}, 0, len(jobs)
+
+        def drain(limit):
+            nonlocal finished
+            while len(pending) > limit:
+                done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    pending.pop(fut)
+                    on_result(*fut.result())  # re-raises a worker's error
+                    finished += 1
+                    if on_done:
+                        on_done(finished, total)
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            try:
+                for i, kind in jobs:
+                    ctx.check_cancel()
+                    drain(workers * 2 - 1)  # keep at most 2x workers pages in memory
+                    cs = fitz.csRGB if kind == "full" else fitz.csGRAY  # grey is enough to read text
+                    pix = doc[i].get_pixmap(dpi=OCR_DPI, colorspace=cs, alpha=False)
+                    pending[ex.submit(job, i, kind, (pix.width, pix.height), pix.samples)] = i
+                drain(0)
+            except BaseException:
+                abort.set()
+                for fut in pending:
+                    fut.cancel()
+                raise
+
+
+def searchable_doc(ctx: Ctx, doc, force: bool, lang: str, on_done=None, inplace: bool = False):
+    """
+    Return (result_doc, pages_ocrd): scanned pages gain an invisible text layer. Where possible the
+    original page (and its picture, untouched) stays and the text is laid over it; pages that are rotated,
+    or redone with Force OCR, are re-rendered instead. Bookmarks and properties are kept.
+    With inplace=True `doc` itself is modified and returned.
+    """
+    n = len(doc)
+    kinds = classify_pages(doc)
+    need = [i for i in range(n) if (force and kinds[i] != "blank") or kinds[i] == "scan"]
+    out = doc
+    if not inplace:
+        out = fitz.open()
+        out.insert_pdf(doc)
+    if not need:
+        copy_doc_info(doc, out)
+        return out, 0
+
+    ctx.need_tesseract(lang)
+    overlay_ok = tesseract_supports_textonly()
+    jobs = [(i, "textonly" if overlay_ok and kinds[i] == "scan" and doc[i].rotation == 0 else "full")
+            for i in need]
+
+    def apply(i, kind, data):
+        ocr_doc = fitz.open("pdf", data)
+        try:
+            if kind == "textonly":
+                page = out[i]
+                page.show_pdf_page(page.rect, ocr_doc, 0, keep_proportion=False, overlay=True)
+            else:  # replace the page by the OCR'd rendering
+                rect = out[i].rect
+                out.delete_page(i)
+                new = out.new_page(i, width=rect.width, height=rect.height)
+                new.show_pdf_page(new.rect, ocr_doc, 0, keep_proportion=False)
+        finally:
+            ocr_doc.close()
+
+    ocr_pages(ctx, doc, jobs, lang, apply, on_done)
+    if not inplace:
+        copy_doc_info(doc, out)  # last, so bookmarks point at the final pages (re-rendered pages are new)
+    return out, len(need)# ----------------------------------------------------------------------------
 # Convert tasks
 # ----------------------------------------------------------------------------
 def office_to_pdf(ctx: Ctx, src: Path):
@@ -555,15 +871,10 @@ def office_to_pdf(ctx: Ctx, src: Path):
     kind = "word" if ext in WORD_EXT else "excel" if ext in EXCEL_EXT else "powerpoint"
     final = ctx.out_file(src, "", ".pdf")
     ctx.log(f"  converting with Microsoft {kind.title()}")
-    with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td) / "out.pdf"
-        ctx.office.convert(kind, src, tmp)
+    with staged(final) as tmp:
+        ctx.office.convert(kind, src, tmp, ctx.cancel)
         if not tmp.exists():
             raise RuntimeError(f"{kind.title()} did not produce a PDF.")
-        final.parent.mkdir(parents=True, exist_ok=True)
-        if final.exists():
-            final.unlink()
-        shutil.move(str(tmp), str(final))
     return [final]
 
 
@@ -587,6 +898,19 @@ def _add_runs(para, runs):
             r.font.size = Pt(size)
         if sup:
             r.font.superscript = True
+
+
+_HARD_HYPHEN_WORDS = {"self", "well", "cross", "half", "ex", "non", "semi", "quasi", "all", "ill", "high",
+                      "low", "long", "short", "anti"}
+
+
+def _is_soft_hyphen(prev: str, nxt: str) -> bool:
+    """True if a line ending in '-' is a typesetting hyphenation (join the word), not a real hyphen."""
+    prev = prev.rstrip()
+    if not prev.endswith("-") or not nxt[:1].islower():
+        return False
+    word = re.search(r"([^\W\d_]+)-$", prev)  # letters right before the hyphen ('1990-' or ' -' are not)
+    return bool(word) and word.group(1).lower() not in _HARD_HYPHEN_WORDS
 
 
 def add_page_simple(out, page, keep_breaks: bool):
@@ -628,7 +952,7 @@ def add_page_simple(out, page, keep_breaks: bool):
             if i < len(lines) - 1:
                 last_text, last_style = runs[-1]
                 next_first = lines[i + 1][0][0]
-                if last_text.rstrip().endswith("-") and next_first[:1].islower():
+                if _is_soft_hyphen(last_text, next_first):
                     runs[-1] = (last_text.rstrip()[:-1], last_style)  # undo line-end hyphenation
                 else:
                     runs.append((" ", last_style))
@@ -636,9 +960,39 @@ def add_page_simple(out, page, keep_breaks: bool):
         _add_runs(out.add_paragraph(), merged)
 
 
+@contextmanager
+def pdf2docx_progress(ctx: Ctx):
+    """
+    pdf2docx has no progress or cancel hooks, but it logs '(3/20) Page 3' for every page. A logging
+    handler turns those lines into the progress bar, and raising Cancelled from it stops the conversion.
+    """
+    pat = re.compile(r"\((\d+)/(\d+)\)\s+Page")
+    seen = [0]
+
+    class Hook(logging.Handler):
+        def emit(self, record):
+            ctx.check_cancel()
+            m = pat.search(record.getMessage())
+            if m:
+                seen[0] += 1  # every page is logged twice: parsing, then writing
+                ctx.progress(min(0.98, seen[0] / (2 * int(m.group(2)))))
+
+    root = logging.getLogger()
+    hook, old_level = Hook(), root.level
+    root.addHandler(hook)
+    if old_level == logging.NOTSET or old_level > logging.INFO:
+        root.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        root.removeHandler(hook)
+        root.setLevel(old_level)
+
+
 def pdf_to_word(ctx: Ctx, src: Path):
     """
-    ocr_mode: "Auto"      -> text PDFs keep their layout (pdf2docx, full build only); scanned pages are OCR'd
+    ocr_mode: "Auto"      -> layout-preserving pdf2docx whenever the PDF is digital (a few picture pages are
+                             kept as pictures); mostly-scanned PDFs are OCR'd page by page
               "Force OCR" -> every page is rasterised and OCR'd
               "Off"       -> never OCR
     """
@@ -648,18 +1002,24 @@ def pdf_to_word(ctx: Ctx, src: Path):
     try:
         n = len(doc)
         note_protected(ctx, doc)
-        has_text = [len(p.get_text().strip()) > 20 for p in doc]
+        kinds = classify_pages(doc)
+        scans = [i for i, k in enumerate(kinds) if k == "scan"]
+        digital = [i for i, k in enumerate(kinds) if k == "text"]
 
-        # Full build: fully digital PDF -> layout-preserving conversion
-        if HAS_PDF2DOCX and ocr_mode != "Force OCR" and all(has_text):
-            ctx.log("  text layer found, converting with layout preserved")
+        # Layout-preserving conversion: digital PDFs, or PDFs where only a few pages are pictures
+        # (blank pages never count). Needs the pdf2docx package.
+        few_scans = bool(digital) and len(scans) <= 0.2 * (len(scans) + len(digital))
+        if HAS_PDF2DOCX and ocr_mode != "Force OCR" and (ocr_mode == "Off" or not scans or few_scans):
+            ctx.log("  converting with layout preserved (pdf2docx)")
+            if scans and ocr_mode == "Auto":
+                ctx.log(f"  note: {len(scans)} image-only page(s) stay pictures; use Force OCR to read them as text")
             with tempfile.TemporaryDirectory() as td:
                 source = src
                 if is_protected(doc):  # pdf2docx needs a file it can open without a password
                     source = Path(td) / "unlocked.pdf"
                     doc.save(str(source), encryption=fitz.PDF_ENCRYPT_NONE)
                 doc.close()
-                with staged(final) as tmp:
+                with staged(final) as tmp, pdf2docx_progress(ctx):
                     cv = Pdf2DocxConverter(str(source))
                     try:
                         cv.convert(str(tmp))
@@ -667,37 +1027,46 @@ def pdf_to_word(ctx: Ctx, src: Path):
                         cv.close()
             return [final]
 
-        # Page-by-page path (scanned or mixed PDFs, or pdf2docx not installed)
+        # Page-by-page path (mostly scanned PDFs, Force OCR, or pdf2docx not installed)
         use_ocr = ocr_mode in ("Auto", "Force OCR")
-        need = [i for i in range(n) if ocr_mode == "Force OCR" or not has_text[i]]
+        need = [i for i in range(n) if (ocr_mode == "Force OCR" and kinds[i] != "blank") or
+                (ocr_mode == "Auto" and kinds[i] == "scan")]
         texts = {}
         if use_ocr and need:
             ctx.log(f"  running OCR ({lang}) on {len(need)} page(s) with {ctx.workers} thread(s)")
-            texts = ocr_pages(ctx, doc, need, lang, False, None,
-                              lambda k, t: ctx.progress(0.9 * k / t))
-        elif need and not any(has_text):
+            ocr_pages(ctx, doc, [(i, "text") for i in need], lang,
+                      lambda i, _kind, text: texts.__setitem__(i, text),
+                      lambda k, t: ctx.progress(0.9 * k / t))
+        elif not digital and scans and not use_ocr:
             ctx.log("  no text layer and OCR is off: output will be empty")
-        if not HAS_PDF2DOCX and any(has_text) and ocr_mode != "Force OCR":
+        if not HAS_PDF2DOCX and digital and ocr_mode != "Force OCR":
             ctx.log("  pdf2docx not installed: text, bold/italic and images kept; tables and columns simplified")
 
         from docx import Document
+        from docx.enum.section import WD_ORIENT, WD_SECTION
         from docx.shared import Pt
 
+        def fit_section(sec, rect):  # page size + 0.75-inch margins
+            sec.page_width, sec.page_height = Pt(rect.width), Pt(rect.height)
+            sec.orientation = WD_ORIENT.LANDSCAPE if rect.width > rect.height else WD_ORIENT.PORTRAIT
+            sec.left_margin = sec.right_margin = sec.top_margin = sec.bottom_margin = Pt(54)
+
         out = Document()
-        first = doc[0].rect  # match the first page's size, with 0.75-inch margins
-        sec = out.sections[0]
-        sec.page_width, sec.page_height = Pt(first.width), Pt(first.height)
-        sec.left_margin = sec.right_margin = sec.top_margin = sec.bottom_margin = Pt(54)
+        fit_section(out.sections[0], doc[0].rect)
+        sizes = [(round(p.rect.width), round(p.rect.height)) for p in doc]
 
         base = 0.9 if texts else 0.0
         for i, page in enumerate(doc):
             ctx.check_cancel()
+            if i > 0:
+                if sizes[i] != sizes[i - 1]:  # a page of another size starts a new section
+                    fit_section(out.add_section(WD_SECTION.NEW_PAGE), page.rect)
+                else:
+                    out.add_page_break()
             if i in texts:
                 add_text(out, texts[i], keep)
-            elif ocr_mode != "Force OCR" and has_text[i]:
+            elif ocr_mode != "Force OCR" and kinds[i] == "text":
                 add_page_simple(out, page, keep)
-            if i < n - 1:
-                out.add_page_break()
             ctx.progress(base + (1 - base) * (i + 1) / n)
         with staged(final) as tmp:
             out.save(str(tmp))
@@ -709,9 +1078,9 @@ def pdf_to_word(ctx: Ctx, src: Path):
 
 def pdf_to_searchable(ctx: Ctx, src: Path):
     """
-    Add an invisible OCR text layer so a scanned PDF becomes searchable/selectable.
-    "Auto": pages that already have text are copied untouched; "Force OCR": every page is redone.
-    Scanned pages are re-encoded as JPEG (300 DPI) with Tesseract's text layer on top.
+    Add an invisible OCR text layer so a scanned PDF becomes searchable/selectable. Scanned pages keep
+    their original picture untouched with the text laid over it; pages that already have text are copied
+    as they are. "Force OCR" re-renders and redoes every page. Bookmarks and properties are kept.
     """
     lang = ctx.s["lang"]
     final = ctx.out_file(src, "_searchable", ".pdf")
@@ -720,12 +1089,11 @@ def pdf_to_searchable(ctx: Ctx, src: Path):
     try:
         note_protected(ctx, doc)
         ctx.log(f"  running OCR ({lang}) with {ctx.workers} thread(s)")
-        with tempfile.TemporaryDirectory() as td:
-            out, count = searchable_doc(ctx, doc, ctx.s["ocr_mode"] == "Force OCR", lang, td,
-                                        lambda k, t: ctx.progress(0.95 * k / t))
+        out, count = searchable_doc(ctx, doc, ctx.s["ocr_mode"] == "Force OCR", lang,
+                                    lambda k, t: ctx.progress(0.95 * k / t))
         n = len(doc)
         if count == 0:
-            ctx.log("  every page already had text; nothing needed OCR (use Force OCR to redo)")
+            ctx.log("  no page needed OCR (use Force OCR to redo pages that already have text)")
         else:
             ctx.log(f"  OCR'd {count} of {n} page(s)")
         with staged(final) as tmp:
@@ -739,25 +1107,32 @@ def pdf_to_searchable(ctx: Ctx, src: Path):
 
 
 def iter_image_frames(path: Path):
-    """Yield (jpeg_bytes, (w, h), dpi) for every frame of an image file (multi-page TIFFs included)."""
+    """
+    Yield (image_bytes, (w, h), dpi) for every frame of an image file (multi-page TIFFs included).
+    A single JPEG or PNG is passed through byte for byte (no quality loss, no size growth). Other formats
+    are stored losslessly (PNG) when they are line art, palette, grey or transparent, otherwise as JPEG.
+    """
     from PIL import Image, ImageOps, ImageSequence
 
     with Image.open(path) as im:
+        fmt = (im.format or "").upper()
         try:
             dpi = float(im.info.get("dpi", (0, 0))[0] or 0)
         except (TypeError, ValueError):
             dpi = 0.0
+        plain = getattr(im, "n_frames", 1) == 1 and im.mode in ("1", "L", "P", "RGB", "RGBA", "LA")
+        if plain and fmt in ("JPEG", "PNG") and im.getexif().get(0x0112, 1) in (0, 1):
+            yield path.read_bytes(), im.size, dpi
+            return
         for frame in ImageSequence.Iterator(im):
             fr = ImageOps.exif_transpose(frame.copy())
-            if fr.mode in ("RGBA", "LA") or (fr.mode == "P" and "transparency" in fr.info):
-                rgba = fr.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, "white")
-                bg.paste(rgba, mask=rgba.split()[-1])
-                fr = bg
-            elif fr.mode not in ("RGB", "L"):
-                fr = fr.convert("RGB")
             buf = io.BytesIO()
-            fr.save(buf, "JPEG", quality=90)
+            if fr.mode in ("1", "L", "P", "PA", "LA", "RGBA") or fmt in ("BMP", "GIF"):
+                fr.save(buf, "PNG")
+            else:
+                if fr.mode != "RGB":
+                    fr = fr.convert("RGB")
+                fr.save(buf, "JPEG", quality=92)
             yield buf.getvalue(), fr.size, dpi
 
 
@@ -769,7 +1144,6 @@ def images_to_pdf(ctx: Ctx, files):
     final = ctx.out_file(first, "_combined" if combine else "", ".pdf")
     searchable = s["img_searchable"]
     out = fitz.open()
-    result = None
     try:
         for k, f in enumerate(files):
             ctx.check_cancel()
@@ -787,18 +1161,14 @@ def images_to_pdf(ctx: Ctx, files):
                     rect = page.rect
                 page.insert_image(rect, stream=data)
             ctx.progress((0.4 if searchable else 0.9) * (k + 1) / len(files))
-        result = out
         if searchable:
             ctx.log(f"  running OCR ({s['lang']}) with {ctx.workers} thread(s)")
-            with tempfile.TemporaryDirectory() as td:
-                result, _ = searchable_doc(ctx, out, False, s["lang"], td,
-                                           lambda k, t: ctx.progress(0.4 + 0.55 * k / t))
+            searchable_doc(ctx, out, False, s["lang"], lambda k, t: ctx.progress(0.4 + 0.55 * k / t),
+                           inplace=True)  # the original pictures stay as they are; text goes on top
         with staged(final) as tmp:
-            result.save(str(tmp), garbage=3, deflate=True)
+            out.save(str(tmp), garbage=3, deflate=True)
         return [final]
     finally:
-        if result is not None and result is not out:
-            result.close()
         out.close()
 
 
@@ -839,11 +1209,9 @@ def merge_pdfs(ctx: Ctx, files):
     name = re.sub(r'[\\/:*?"<>|]+', "_", (ctx.s["merge_name"] or "merged").strip()) or "merged"
     if name.lower().endswith(".pdf"):
         name = name[:-4]
-    d = ctx.out_dir or files[0].parent
-    final = d / f"{name}.pdf"
-    if not ctx.overwrite:
-        final = unique_path(final)
+    final = ctx.claim((ctx.out_dir or files[0].parent) / f"{name}.pdf")
     out = fitz.open()
+    toc, offset = [], 0
     try:
         for k, f in enumerate(files):
             ctx.check_cancel()
@@ -851,16 +1219,37 @@ def merge_pdfs(ctx: Ctx, files):
             doc = open_pdf(ctx, f)
             try:
                 note_protected(ctx, doc)
+                for level, title, page in doc.get_toc():  # keep each file's bookmarks, shifted to the new pages
+                    if page >= 1:
+                        toc.append([level, title, page + offset])
+                offset += len(doc)
                 out.insert_pdf(doc)
             finally:
                 doc.close()
             ctx.progress((k + 1) / len(files))
+        out.set_metadata({"title": name})
+        if toc:
+            try:
+                out.set_toc(toc)
+            except Exception:
+                ctx.log("  note: the bookmarks could not be carried over")
         with staged(final) as tmp:
             out.save(str(tmp), garbage=3, deflate=True)
         ctx.log(f"  {len(out)} pages in total")
         return [final]
     finally:
         out.close()
+
+
+def _runs(pages: list[int]) -> list[tuple[int, int]]:
+    """[0,1,2,5,6] -> [(0,2),(5,6)]: consecutive pages can be copied in one call."""
+    runs: list[list[int]] = []
+    for p in pages:
+        if runs and p == runs[-1][1] + 1:
+            runs[-1][1] = p
+        else:
+            runs.append([p, p])
+    return [(a, b) for a, b in runs]
 
 
 def split_pdf(ctx: Ctx, src: Path):
@@ -888,13 +1277,11 @@ def split_pdf(ctx: Ctx, src: Path):
             ctx.check_cancel()
             a, b = g[0] + 1, g[-1] + 1
             label = f"p{a:0{width}d}" if len(g) == 1 else f"p{a:0{width}d}-{b:0{width}d}"
-            final = folder / f"{src.stem}_{label}.pdf"
-            if not ctx.overwrite:
-                final = unique_path(final)
+            final = ctx.claim(folder / f"{src.stem}_{label}.pdf")
             new = fitz.open()
             try:
-                for p in g:
-                    new.insert_pdf(doc, from_page=p, to_page=p)
+                for a0, b0 in _runs(g):
+                    new.insert_pdf(doc, from_page=a0, to_page=b0)
                 with staged(final) as tmp:
                     new.save(str(tmp), garbage=3, deflate=True)
             finally:
@@ -957,6 +1344,8 @@ def reorder_pages(ctx: Ctx, src: Path):
         note_protected(ctx, doc)
         order = parse_pages(spec, n, ordered=True)
         listed = set(order)
+        if len(order) > len(listed):
+            ctx.log(f"  note: {len(order) - len(listed)} page(s) are listed more than once and will be copied")
         order += [i for i in range(n) if i not in listed]  # pages you didn't list follow in original order
         doc.select(order)
         ctx.log(f"  new order: {', '.join(str(i + 1) for i in order[:30])}{' …' if len(order) > 30 else ''}")
@@ -972,6 +1361,10 @@ COMPRESS_PRESETS = {
     "Balanced": dict(dpi_threshold=170, dpi_target=130, quality=75),
     "Strong": dict(dpi_threshold=130, dpi_target=100, quality=50),
 }
+
+
+class _NoGain(Exception):
+    pass
 
 
 def compress_pdf(ctx: Ctx, src: Path):
@@ -992,15 +1385,19 @@ def compress_pdf(ctx: Ctx, src: Path):
             else:
                 ctx.log("  this PyMuPDF version can't recompress images; doing lossless compression only")
         ctx.check_cancel()
-        with staged(final) as tmp:
-            doc.save(str(tmp), garbage=4, deflate=True, clean=True)
+        try:
+            with staged(final) as tmp:
+                doc.save(str(tmp), garbage=4, deflate=True, clean=True)
+                if tmp.stat().st_size >= before:
+                    raise _NoGain()  # leaves without moving the file into place
+        except _NoGain:
+            ctx.log(f"  already well compressed ({human_size(before)}); no new file was made")
+            return []
         ctx.progress(1)
     finally:
         doc.close()
     after = final.stat().st_size
-    change = (after - before) / before * 100 if before else 0
-    ctx.log(f"  {human_size(before)} → {human_size(after)} ({change:+.0f}%)"
-            + ("  (no reduction: already well compressed)" if after >= before else ""))
+    ctx.log(f"  {human_size(before)} → {human_size(after)} ({(after - before) / before * 100:+.0f}%)")
     return [final]
 
 
@@ -1160,6 +1557,44 @@ class PasswordDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class TesseractWarning(ctk.CTkToplevel):
+    """Shown at start-up when Tesseract isn't installed; can be silenced for next time."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.open_download = False
+        self.dont_show = ctk.BooleanVar(value=False)
+        self.title("Tesseract OCR not found")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(self, text=TESSERACT_MISSING_MSG, wraplength=460, justify="left").grid(
+            row=0, column=0, padx=20, pady=(18, 8), sticky="w")
+        ctk.CTkCheckBox(self, text="Don't show this again", variable=self.dont_show).grid(
+            row=1, column=0, padx=20, pady=(0, 10), sticky="w")
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.grid(row=2, column=0, padx=20, pady=(0, 18), sticky="e")
+        ctk.CTkButton(row, text="Close", width=90, fg_color="transparent", border_width=1,
+                      text_color=("gray10", "gray90"), command=self.destroy).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(row, text="Open download page", width=160, command=self._download).pack(side="left")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - 500) // 2
+        y = parent.winfo_rooty() + 120
+        self.geometry(f"500x{self.winfo_reqheight()}+{max(x, 0)}+{max(y, 0)}")
+        self.after(150, self._focus)
+
+    def _focus(self):
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+
+    def _download(self):
+        self.open_download = True
+        self.destroy()
+
+
 _APP_BASES = (ctk.CTk, TkinterDnD.DnDWrapper) if HAS_DND else (ctk.CTk,)
 
 
@@ -1168,7 +1603,7 @@ class App(*_APP_BASES):
         super().__init__()
         if HAS_DND:
             self.TkdndVersion = TkinterDnD._require(self)
-        self.title("Doc ⇄ PDF Converter (OCR)")
+        self.title(APP_TITLE)
         w, h = 860, 720  # opening size
         x = (self.winfo_screenwidth() - w) // 2
         y = max((self.winfo_screenheight() - h) // 2 - 20, 0)
@@ -1178,6 +1613,7 @@ class App(*_APP_BASES):
         ctk.set_default_color_theme("blue")
 
         self.cfg = load_settings()
+        self.hide_tess_warning = bool(self._cfg("hide_tess_warning", False))
         self.files: list[Path] = []
         self.status: dict[Path, str] = {}  # "ok" / "fail" marks shown in the list
         self.retry_files: list[Path] = []
@@ -1219,7 +1655,7 @@ class App(*_APP_BASES):
         top = ctk.CTkFrame(self, fg_color="transparent")
         top.grid(row=0, column=0, padx=20, pady=(16, 6), sticky="ew")
         top.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(top, text="Doc ⇄ PDF Converter", font=ctk.CTkFont(size=22, weight="bold")).grid(
+        ctk.CTkLabel(top, text=APP_TITLE, font=ctk.CTkFont(size=22, weight="bold")).grid(
             row=0, column=0, sticky="w")
         ctk.CTkLabel(top, text="Task:").grid(row=0, column=1, padx=(0, 8))
         saved = self._cfg("task", TASKS[0][0])
@@ -1231,19 +1667,21 @@ class App(*_APP_BASES):
         # Row 1: file buttons
         btns = ctk.CTkFrame(self, fg_color="transparent")
         btns.grid(row=1, column=0, padx=20, pady=4, sticky="ew")
-        ctk.CTkButton(btns, text="Add files…", width=105, command=self.add_files).pack(side="left")
-        ctk.CTkButton(btns, text="Add folder…", width=105, command=self.add_folder).pack(side="left", padx=8)
-        ctk.CTkButton(btns, text="Sort A→Z", width=85, fg_color="transparent", border_width=1,
-                      text_color=("gray10", "gray90"), command=self.sort_files).pack(side="left")
-        ctk.CTkButton(btns, text="Clear", width=70, fg_color="transparent", border_width=1,
-                      text_color=("gray10", "gray90"), command=self.clear_files).pack(side="left", padx=8)
+        flat = dict(fg_color="transparent", border_width=1, text_color=("gray10", "gray90"))
+        ctk.CTkButton(btns, text="Add files…", width=100, command=self.add_files).pack(side="left")
+        ctk.CTkButton(btns, text="Add folder…", width=100, command=self.add_folder).pack(side="left", padx=6)
+        self.recursive_var = ctk.BooleanVar(value=self._cfg("recursive", False))
+        ctk.CTkCheckBox(btns, text="Subfolders", variable=self.recursive_var, width=90).pack(side="left", padx=(2, 8))
+        ctk.CTkButton(btns, text="Sort A→Z", width=80, command=self.sort_files, **flat).pack(side="left")
+        ctk.CTkButton(btns, text="▲", width=32, command=lambda: self.move_selected(-1), **flat).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(btns, text="▼", width=32, command=lambda: self.move_selected(1), **flat).pack(side="left", padx=4)
+        ctk.CTkButton(btns, text="Remove", width=70, command=self.remove_selected, **flat).pack(side="left", padx=(4, 0))
+        ctk.CTkButton(btns, text="Clear", width=60, command=self.clear_files, **flat).pack(side="left", padx=6)
         self.count_label = ctk.CTkLabel(btns, text="0 files")
         self.count_label.pack(side="right")
 
         # Row 2: file list
-        self.list_frame = ctk.CTkScrollableFrame(self, label_text="Files")
-        self.list_frame.grid(row=2, column=0, padx=20, pady=4, sticky="nsew")
-        self.list_frame.grid_columnconfigure(0, weight=1)
+        self._build_file_list()
 
         # Row 3: options
         opts = ctk.CTkFrame(self)
@@ -1295,6 +1733,41 @@ class App(*_APP_BASES):
             self.dnd_bind("<<Drop>>", self._on_drop)
 
         self._on_task_change(self.task_var.get(), keep_files=True)
+
+    def _build_file_list(self):
+        """A Treeview instead of a widget per file: stays fast with thousands of files."""
+        box = ctk.CTkFrame(self)
+        box.grid(row=2, column=0, padx=20, pady=4, sticky="nsew")
+        box.grid_columnconfigure(0, weight=1)
+        box.grid_rowconfigure(0, weight=1)
+        dark = ctk.get_appearance_mode() == "Dark"
+        bg, fg, sel, head = (("#2b2b2b", "#dce4ee", "#1f538d", "#383838") if dark
+                             else ("#ffffff", "#1a1a1a", "#3b8ed0", "#e8e8e8"))
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("Files.Treeview", background=bg, fieldbackground=bg, foreground=fg,
+                        borderwidth=0, rowheight=24)
+        style.configure("Files.Treeview.Heading", background=head, foreground=fg, relief="flat")
+        style.map("Files.Treeview", background=[("selected", sel)], foreground=[("selected", "#ffffff")])
+        self.tree = ttk.Treeview(box, style="Files.Treeview", columns=("name", "folder"), show="headings",
+                                 selectmode="extended")
+        self.tree.heading("name", text="File", anchor="w")
+        self.tree.heading("folder", text="Folder", anchor="w")
+        self.tree.column("name", width=300, anchor="w")
+        self.tree.column("folder", width=420, anchor="w")
+        self.tree.tag_configure("ok", foreground="#3fb950" if dark else "#1a7f37")
+        self.tree.tag_configure("fail", foreground="#f97066" if dark else "#b42318")
+        sb = ctk.CTkScrollbar(box, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=6)
+        sb.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=6)
+        self.tree.bind("<Delete>", lambda _e: self.remove_selected())
+        hint = ("Drag & drop files or folders here, or use the buttons above" if HAS_DND
+                else "Use the buttons above to add files\n(optional: pip install tkinterdnd2 for drag & drop)")
+        self.empty_lbl = ctk.CTkLabel(box, text=hint, text_color="gray50")
 
     def _build_ocr_row(self, opts):
         self.ocr_row = ctk.CTkFrame(opts, fg_color="transparent")
@@ -1396,7 +1869,7 @@ class App(*_APP_BASES):
         self.merge_entry = ctk.CTkEntry(g, width=200)
         self.merge_entry.insert(0, self._cfg("merge_name", "merged"))
         self.merge_entry.pack(side="left", padx=6)
-        self._hint(g, ".pdf  ·  files are merged in list order (use ▲ ▼ to reorder)").pack(side="left", padx=6)
+        self._hint(g, ".pdf  ·  files are merged in list order (select files, then ▲ ▼ to reorder)").pack(side="left", padx=6)
 
         # unlock
         g = group("unlock")
@@ -1451,12 +1924,12 @@ class App(*_APP_BASES):
 
         if key == "delete":
             self.pages_lbl.configure(text="Pages to delete:")
-            self.pages_entry.configure(placeholder_text="e.g. 2, 5-7, last")
+            self.pages_entry.configure(placeholder_text="e.g. 2, 5-7, last-1, last")
             self.pages_hint.configure(text="")
         elif key == "reorder":
             self.pages_lbl.configure(text="New order:")
             self.pages_entry.configure(placeholder_text="e.g. 3, 1, 2, 5-9")
-            self.pages_hint.configure(text="Pages you don't list follow at the end. 9-5 counts down.")
+            self.pages_hint.configure(text="Pages you don't list follow at the end. 9-5 counts down; a page listed twice is copied.")
         self._update_split_hint()
 
     def _update_split_hint(self):
@@ -1477,24 +1950,33 @@ class App(*_APP_BASES):
     def add_folder(self):
         folder = filedialog.askdirectory(title="Select a folder")
         if folder:
-            ext = self._current_ext()
-            self._add_paths(sorted(p for p in Path(folder).iterdir() if p.suffix.lower() in ext))
+            found, errors = scan_folder(Path(folder), self._current_ext(), bool(self.recursive_var.get()))
+            if errors:
+                self.log(f"Some folders could not be read ({errors}); they were skipped.")
+            if not found:
+                self.log("No matching files in that folder.")
+            self._add_paths(found)
 
     def _on_drop(self, event):
         if self.busy:
             return
         ext = self._current_ext()
-        found, ignored = [], []
+        recursive = bool(self.recursive_var.get())
+        found, ignored, errors = [], [], 0
         for raw in self.tk.splitlist(event.data):  # handles paths with spaces
             p = Path(raw)
             if p.is_dir():
-                found.extend(sorted(q for q in p.iterdir() if q.suffix.lower() in ext))
+                f, e = scan_folder(p, ext, recursive)
+                found += f
+                errors += e
             elif p.suffix.lower() in ext:
                 found.append(p)
             else:
                 ignored.append(p.name)
         if ignored:
             self.log(f"Ignored (not supported for this task): {', '.join(ignored)}")
+        if errors:
+            self.log(f"Some folders could not be read ({errors}); they were skipped.")
         self._add_paths(found)
 
     def _add_paths(self, paths):
@@ -1504,24 +1986,40 @@ class App(*_APP_BASES):
                 self.files.append(p)
         self._refresh_list()
 
-    def remove_file(self, path: Path):
-        if not self.busy and path in self.files:
-            self.files.remove(path)
-            self.status.pop(path, None)
-            self._refresh_list()
+    def _selected_indices(self) -> list[int]:
+        return sorted(int(i) for i in self.tree.selection())
 
-    def move_file(self, path: Path, delta: int):
-        if self.busy or path not in self.files:
+    def remove_selected(self):
+        if self.busy:
             return
-        i = self.files.index(path)
-        j = i + delta
-        if 0 <= j < len(self.files):
-            self.files[i], self.files[j] = self.files[j], self.files[i]
-            self._refresh_list()
+        gone = set(self._selected_indices())
+        if not gone:
+            return
+        for i in gone:
+            self.status.pop(self.files[i], None)
+        self.files = [f for i, f in enumerate(self.files) if i not in gone]
+        self._refresh_list()
+
+    def move_selected(self, delta: int):
+        """Move the selected files one step up (-1) or down (+1)."""
+        idx = self._selected_indices()
+        if self.busy or not idx:
+            return
+        if delta < 0:
+            if idx[0] == 0:
+                return
+            for i in idx:
+                self.files[i - 1], self.files[i] = self.files[i], self.files[i - 1]
+        else:
+            if idx[-1] == len(self.files) - 1:
+                return
+            for i in reversed(idx):
+                self.files[i + 1], self.files[i] = self.files[i], self.files[i + 1]
+        self._refresh_list(select=[i + delta for i in idx])
 
     def sort_files(self):
         if not self.busy:
-            self.files.sort(key=lambda p: (p.parent.as_posix().lower(), p.name.lower()))
+            self.files.sort(key=natural_key)
             self._refresh_list()
 
     def clear_files(self):
@@ -1531,28 +2029,22 @@ class App(*_APP_BASES):
         self.status.clear()
         self._refresh_list()
 
-    def _refresh_list(self):
-        for child in self.list_frame.winfo_children():
-            child.destroy()
-        if not self.files:
-            hint = ("Drag & drop files or folders here, or use the buttons above"
-                    if HAS_DND else "Use the buttons above to add files\n(optional: pip install tkinterdnd2 for drag & drop)")
-            ctk.CTkLabel(self.list_frame, text=hint, text_color="gray50", pady=24).grid(sticky="ew")
-        flat = dict(fg_color="transparent", text_color=("gray20", "gray80"), hover_color=("gray80", "gray30"),
-                    width=26, height=24)
-        for p in self.files:
-            row = ctk.CTkFrame(self.list_frame, fg_color="transparent")
-            row.grid(sticky="ew", pady=1)
-            row.grid_columnconfigure(0, weight=1)
-            mark = {"ok": "✓  ", "fail": "✗  "}.get(self.status.get(p), "")
-            color = {"ok": ("#1a7f37", "#3fb950"), "fail": ("#b42318", "#f97066")}.get(self.status.get(p))
-            lbl = ctk.CTkLabel(row, text=f"{mark}{p}", anchor="w")
-            if color:
-                lbl.configure(text_color=color)
-            lbl.grid(row=0, column=0, sticky="ew")
-            ctk.CTkButton(row, text="▲", command=lambda x=p: self.move_file(x, -1), **flat).grid(row=0, column=1)
-            ctk.CTkButton(row, text="▼", command=lambda x=p: self.move_file(x, 1), **flat).grid(row=0, column=2)
-            ctk.CTkButton(row, text="✕", command=lambda x=p: self.remove_file(x), **flat).grid(row=0, column=3)
+    def _refresh_list(self, select=None):
+        self.tree.delete(*self.tree.get_children())
+        marks = {"ok": "✓  ", "fail": "✗  "}
+        for k, p in enumerate(self.files):
+            st = self.status.get(p, "")
+            self.tree.insert("", "end", iid=str(k), values=(f"{marks.get(st, '')}{p.name}", str(p.parent)),
+                             tags=(st,) if st else ())
+        if select:
+            keep = [str(i) for i in select if 0 <= i < len(self.files)]
+            if keep:
+                self.tree.selection_set(keep)
+                self.tree.see(keep[0])
+        if self.files:
+            self.empty_lbl.place_forget()
+        else:
+            self.empty_lbl.place(relx=0.5, rely=0.5, anchor="center")
         n = len(self.files)
         self.count_label.configure(text=f"{n} file{'s' if n != 1 else ''}")
 
@@ -1599,23 +2091,41 @@ class App(*_APP_BASES):
             pass
         self.after(100, self._poll_queue)
 
+    def _set_languages(self, langs):
+        """Offer the installed language packs in the Language box."""
+        combos = [f"eng+{l}" for l in langs if l != "eng"] if "eng" in langs and len(langs) <= 12 else []
+        self.lang_box.configure(values=(list(langs) + combos) or ["eng"])
+
     def _check_tesseract(self):
-        """Warn once at startup if Tesseract isn't installed, and offer to open the download page."""
+        """Look for Tesseract at start-up; if it's missing, warn once per launch (unless silenced)."""
         try:
             ok = configure_tesseract()
         except Exception:
             ok = False
         if ok:
+            langs = get_installed_languages()
+            if langs:
+                self._set_languages(langs)
+            lacking = missing_languages(self.lang_var.get())
+            if lacking:
+                self.log(f"Note: the OCR language pack(s) {', '.join(lacking)} are not installed in Tesseract. "
+                         f"Installed: {', '.join(langs)}. See {LANG_PACKS_URL}")
             return
         self.log("Tesseract OCR not found: OCR features are unavailable until it is installed.")
-        if messagebox.askyesno(
-            "Tesseract OCR not found",
-            TESSERACT_MISSING_MSG + "\n\nOpen the download page now?",
-            icon="warning",
-        ):
+        if self.hide_tess_warning:
+            return
+        dlg = TesseractWarning(self)
+        self.wait_window(dlg)
+        if dlg.dont_show.get():
+            self.hide_tess_warning = True
+            self._save_settings()
+        if dlg.open_download:
             webbrowser.open(TESSERACT_DOWNLOAD_URL)
 
     def _show_password_dialog(self, name, attempt):
+        if self.cancel_event.is_set():  # cancelled/closing: don't open a dialog nobody is waiting for
+            self.pw_reply.put(None)
+            return
         dlg = PasswordDialog(self, name, attempt)
         self.wait_window(dlg)
         self.pw_reply.put(dlg.result)
@@ -1655,18 +2165,20 @@ class App(*_APP_BASES):
             pages_spec=self.pages_entry.get(),
             compress_level=self.comp_var.get(),
             merge_name=self.merge_entry.get().strip() or "merged",
+            recursive=bool(self.recursive_var.get()),
         )
 
     def _save_settings(self):
         s = self._collect()
         keep = ("ocr_mode", "lang", "threads", "keep_breaks", "auto_pdf", "img_page", "img_combine",
                 "img_searchable", "img_format", "img_dpi", "split_mode", "rotate_angle", "compress_level",
-                "merge_name")
+                "merge_name", "recursive")
         data = {k: s[k] for k in keep}
         data["task"] = self.task_var.get()
         data["out_dir"] = str(s["out_dir"]) if s["out_dir"] else ""
         data["overwrite"] = self.exists_var.get()
         data["open_folder"] = bool(self.open_var.get())
+        data["hide_tess_warning"] = self.hide_tess_warning
         save_settings(data)
 
     # ---- running ---------------------------------------------------------------------------
@@ -1708,6 +2220,11 @@ class App(*_APP_BASES):
         self._save_settings()
         self.busy = True
         self.cancel_event.clear()
+        while True:  # forget any password answer left over from an earlier run
+            try:
+                self.pw_reply.get_nowait()
+            except queue.Empty:
+                break
         self.status = {k: v for k, v in self.status.items() if k not in s["files"]}
         self._refresh_list()
         self.convert_btn.configure(state="disabled", text="Working…")
