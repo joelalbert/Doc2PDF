@@ -10,8 +10,8 @@ permissions:
 
 env:
   SCRIPT_FILE: doc_pdf_converter.py   # must match the script's name in your repo root
-  ICON_FILE: doctopdf.ico             # must exist in your repo root
-  APP_NAME: DocPDFConverter
+  ICON_FILE: pagemorph.ico             # must exist in your repo root
+  APP_NAME: PageMorph
 
 jobs:
   build:
@@ -35,12 +35,12 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: "3.12"
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller customtkinter pymupdf python-docx pytesseract pillow pywin32 tkinterdnd2 pdf2docx
+          pip install pyinstaller customtkinter pymupdf python-docx pillow pywin32 tkinterdnd2 pdf2docx
 
       # Tesseract is NOT bundled: the app looks for it on the PATH / default install
       # folder at run time and warns the user to install it if it is missing.
